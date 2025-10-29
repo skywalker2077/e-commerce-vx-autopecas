@@ -12,7 +12,6 @@
    ```
    AWS_ACCESS_KEY_ID
    AWS_SECRET_ACCESS_KEY
-   SLACK_WEBHOOK_URL (opcional)
    ```
 
 3. **Branches**:
