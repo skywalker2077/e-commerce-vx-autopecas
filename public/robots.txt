@@ -1,0 +1,10 @@
+# VX Autopeças - Robots.txt
+
+User-agent: *
+Allow: /
+
+# Sitemap
+Sitemap: http://localhost:3000/sitemap.xml
+
+# Disallow admin areas
+Disallow: /admin

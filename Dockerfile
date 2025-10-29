@@ -15,7 +15,7 @@ USER root
 RUN dnf update -y && \
     dnf install -y \
         git \
-        curl \
+        --allowerasing \
         && \
     dnf clean all && \
     rm -rf /var/cache/dnf

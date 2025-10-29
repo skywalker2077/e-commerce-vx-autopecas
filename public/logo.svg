@@ -1,0 +1,8 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path stroke-linejoin="round" stroke-linecap="round" stroke-width="2" stroke="#3b82f6" 
+        d="M6 12L16 6L26 12V24C26 24.5304 25.7893 25.0391 25.4142 25.4142C25.0391 25.7893 24.5304 26 24 26H8C7.46957 26 6.96086 25.7893 6.58579 25.4142C6.21071 25.0391 6 24.5304 6 24V12Z"/>
+  <path stroke-linejoin="round" stroke-linecap="round" stroke-width="2" stroke="#3b82f6" 
+        d="M12 26V16H20V26"/>
+  <circle fill="#3b82f6" r="2" cy="8" cx="16"/>
+  <text fill="#3b82f6" font-weight="bold" font-size="6" y="30" x="4">VX</text>
+</svg>

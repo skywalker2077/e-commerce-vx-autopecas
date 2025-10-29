@@ -1,0 +1,369 @@
+# VX Autopeças - GitHub Actions Workflow para Deploy Automatizado
+# Este workflow executa deploy automático quando há push para as branches main (prod) ou develop (dev)
+
+name: VX Autopeças - Deploy AWS
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+        - dev
+        - prod
+      action:
+        description: 'Terraform action'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+        - plan
+        - apply
+        - destroy
+
+env:
+  AWS_REGION: us-east-1
+  TERRAFORM_VERSION: 1.6.0
+
+jobs:
+  # Job para determinar ambiente baseado na branch
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.set-env.outputs.environment }}
+      should-deploy: ${{ steps.set-env.outputs.should-deploy }}
+    steps:
+      - name: Determine environment
+        id: set-env
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
+            echo "should-deploy=true" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+            echo "environment=prod" >> $GITHUB_OUTPUT
+            echo "should-deploy=true" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
+            echo "environment=dev" >> $GITHUB_OUTPUT
+            echo "should-deploy=true" >> $GITHUB_OUTPUT
+          else
+            echo "environment=dev" >> $GITHUB_OUTPUT
+            echo "should-deploy=false" >> $GITHUB_OUTPUT
+          fi
+
+  # Job para validação e testes
+  validate:
+    runs-on: ubuntu-latest
+    needs: setup
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          cd backend && npm ci
+
+      - name: Run linting
+        run: |
+          npm run lint
+          cd backend && npm run lint
+
+      - name: Run tests
+        run: |
+          npm test
+          cd backend && npm test
+
+      - name: Build application
+        run: |
+          npm run build
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Format Check
+        run: |
+          cd terraform
+          terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        run: |
+          cd terraform/environments/${{ needs.setup.outputs.environment }}
+          terraform init -backend=false
+          terraform validate
+
+  # Job para security scan
+  security:
+    runs-on: ubuntu-latest
+    needs: setup
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  # Job para build das imagens Docker
+  build:
+    runs-on: ubuntu-latest
+    needs: [setup, validate, security]
+    if: needs.setup.outputs.should-deploy == 'true'
+    outputs:
+      frontend-image: ${{ steps.build-images.outputs.frontend-image }}
+      backend-image: ${{ steps.build-images.outputs.backend-image }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker images
+        id: build-images
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+          ENVIRONMENT: ${{ needs.setup.outputs.environment }}
+        run: |
+          # Build Frontend
+          docker build -t $ECR_REGISTRY/vx-autopecas-frontend-$ENVIRONMENT:$IMAGE_TAG .
+          docker build -t $ECR_REGISTRY/vx-autopecas-frontend-$ENVIRONMENT:latest .
+          docker push $ECR_REGISTRY/vx-autopecas-frontend-$ENVIRONMENT:$IMAGE_TAG
+          docker push $ECR_REGISTRY/vx-autopecas-frontend-$ENVIRONMENT:latest
+          
+          # Build Backend
+          docker build -t $ECR_REGISTRY/vx-autopecas-backend-$ENVIRONMENT:$IMAGE_TAG ./backend
+          docker build -t $ECR_REGISTRY/vx-autopecas-backend-$ENVIRONMENT:latest ./backend
+          docker push $ECR_REGISTRY/vx-autopecas-backend-$ENVIRONMENT:$IMAGE_TAG
+          docker push $ECR_REGISTRY/vx-autopecas-backend-$ENVIRONMENT:latest
+          
+          echo "frontend-image=$ECR_REGISTRY/vx-autopecas-frontend-$ENVIRONMENT:$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "backend-image=$ECR_REGISTRY/vx-autopecas-backend-$ENVIRONMENT:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  # Job para deploy da infraestrutura
+  deploy-infrastructure:
+    runs-on: ubuntu-latest
+    needs: [setup, build]
+    if: needs.setup.outputs.should-deploy == 'true'
+    environment: ${{ needs.setup.outputs.environment }}
+    env:
+      TF_VAR_frontend_image: ${{ needs.build.outputs.frontend-image }}
+      TF_VAR_backend_image: ${{ needs.build.outputs.backend-image }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Create S3 bucket for Terraform state
+        run: |
+          BUCKET_NAME="vx-autopecas-terraform-state-${{ needs.setup.outputs.environment }}"
+          aws s3api head-bucket --bucket "$BUCKET_NAME" 2>/dev/null || \
+          aws s3api create-bucket --bucket "$BUCKET_NAME" --region ${{ env.AWS_REGION }}
+          
+          # Enable versioning
+          aws s3api put-bucket-versioning --bucket "$BUCKET_NAME" \
+            --versioning-configuration Status=Enabled
+          
+          # Enable encryption
+          aws s3api put-bucket-encryption --bucket "$BUCKET_NAME" \
+            --server-side-encryption-configuration \
+            '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+      - name: Create DynamoDB table for Terraform locks
+        run: |
+          TABLE_NAME="vx-autopecas-terraform-locks"
+          aws dynamodb describe-table --table-name "$TABLE_NAME" 2>/dev/null || \
+          aws dynamodb create-table \
+            --table-name "$TABLE_NAME" \
+            --attribute-definitions AttributeName=LockID,AttributeType=S \
+            --key-schema AttributeName=LockID,KeyType=HASH \
+            --provisioned-throughput ReadCapacityUnits=5,WriteCapacityUnits=5
+          
+          # Wait for table to be active
+          aws dynamodb wait table-exists --table-name "$TABLE_NAME"
+
+      - name: Terraform Init
+        working-directory: terraform/environments/${{ needs.setup.outputs.environment }}
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: terraform/environments/${{ needs.setup.outputs.environment }}
+        run: |
+          terraform plan \
+            -var-file="terraform.tfvars" \
+            -var="frontend_image=${{ needs.build.outputs.frontend-image }}" \
+            -var="backend_image=${{ needs.build.outputs.backend-image }}" \
+            -out="tfplan"
+
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v3
+        with:
+          name: tfplan-${{ needs.setup.outputs.environment }}
+          path: terraform/environments/${{ needs.setup.outputs.environment }}/tfplan
+
+      - name: Terraform Apply
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+        working-directory: terraform/environments/${{ needs.setup.outputs.environment }}
+        run: |
+          terraform apply \
+            -var-file="terraform.tfvars" \
+            -var="frontend_image=${{ needs.build.outputs.frontend-image }}" \
+            -var="backend_image=${{ needs.build.outputs.backend-image }}" \
+            -auto-approve
+
+      - name: Get Terraform Outputs
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+        working-directory: terraform/environments/${{ needs.setup.outputs.environment }}
+        run: |
+          echo "### 🚀 Deploy Summary" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ needs.setup.outputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Region:** ${{ env.AWS_REGION }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📊 Infrastructure Outputs" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          terraform output >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+  # Job para testes de integração pós-deploy
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: [setup, deploy-infrastructure]
+    if: needs.setup.outputs.should-deploy == 'true' && (github.event_name == 'push' || github.event.inputs.action == 'apply')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Get Application URL
+        working-directory: terraform/environments/${{ needs.setup.outputs.environment }}
+        run: |
+          terraform init
+          APP_URL=$(terraform output -raw alb_dns_name)
+          echo "APP_URL=http://$APP_URL" >> $GITHUB_ENV
+
+      - name: Wait for application to be ready
+        run: |
+          echo "Waiting for application to be ready at $APP_URL"
+          for i in {1..30}; do
+            if curl -f "$APP_URL/health" >/dev/null 2>&1; then
+              echo "Application is ready!"
+              break
+            fi
+            echo "Attempt $i: Application not ready yet, waiting 30 seconds..."
+            sleep 30
+          done
+
+      - name: Run health checks
+        run: |
+          echo "Running health checks..."
+          
+          # Frontend health check
+          if curl -f "$APP_URL" >/dev/null 2>&1; then
+            echo "✅ Frontend is healthy"
+          else
+            echo "❌ Frontend health check failed"
+            exit 1
+          fi
+          
+          # Backend health check
+          if curl -f "$APP_URL/api/health" >/dev/null 2>&1; then
+            echo "✅ Backend is healthy"
+          else
+            echo "❌ Backend health check failed"
+            exit 1
+          fi
+          
+          # Database connectivity check
+          if curl -f "$APP_URL/api/products" >/dev/null 2>&1; then
+            echo "✅ Database connectivity is healthy"
+          else
+            echo "❌ Database connectivity check failed"
+            exit 1
+          fi
+
+  # Job para notificação do deploy
+  notify:
+    runs-on: ubuntu-latest
+    needs: [setup, deploy-infrastructure, integration-tests]
+    if: always() && needs.setup.outputs.should-deploy == 'true'
+    steps:
+      - name: Notify deployment status
+        uses: 8398a7/action-slack@v3
+        if: always()
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          text: |
+            VX Autopeças Deploy to ${{ needs.setup.outputs.environment }}
+            Status: ${{ job.status }}
+            Commit: ${{ github.sha }}
+            Branch: ${{ github.ref_name }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # Job para cleanup em caso de falha
+  cleanup:
+    runs-on: ubuntu-latest
+    needs: [setup, deploy-infrastructure]
+    if: failure() && needs.setup.outputs.should-deploy == 'true'
+    steps:
+      - name: Cleanup failed deployment
+        run: |
+          echo "Deployment failed. Consider running terraform destroy if needed."
+          echo "Manual cleanup may be required for resources in ${{ needs.setup.outputs.environment }} environment."
